@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kgreasoner"
+version = "0.1.0"
+description = "Knowledge Graph + LLM Reasoner for Ops & Robotics"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Abhishek Mittal" }]
+keywords = ["knowledge-graph", "llm", "rag", "sre", "robotics", "observability"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: System :: Monitoring",
+]
+
+# The core package has zero required third-party dependencies — it runs on the
+# standard library alone. LLM synthesis is an optional extra.
+dependencies = []
+
+[project.optional-dependencies]
+llm = ["anthropic>=0.40"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+kgreasoner = "kgreasoner.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/aabhimittal/knowledge-graph-llm-reasoner"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
