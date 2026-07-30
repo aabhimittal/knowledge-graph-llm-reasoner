@@ -25,4 +25,8 @@ jobs:
       - name: Run tests
         run: pytest -q
       - name: Smoke-test the CLI
-        run: python -m kgreasoner.cli demo
+        run: |
+          python -m kgreasoner.cli demo
+          python -m kgreasoner.cli risk
+          python -m kgreasoner.cli whatif --minutes 45
+          python examples/warehouse_idle_time.py

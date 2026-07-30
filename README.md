@@ -12,7 +12,11 @@ It combines three ingredients so the answer is both **grounded** and
 | Layer | Role | In this repo |
 | --- | --- | --- |
 | **Knowledge graph** | Fast, deterministic relationship traversal | `kgreasoner.graph` (pure-Python property graph; Neo4j-compatible schema) |
-| **Statistics** | Causal attribution (correlation + temporal causality) | `kgreasoner.stats` |
+| **Telemetry hygiene** | Clock skew, gaps, duplicates, wedged sensors | `kgreasoner.timeseries` |
+| **Statistics** | Correlation + temporal causality | `kgreasoner.stats` |
+| **Guarded attribution** | Rival hypotheses, confounder detection | `kgreasoner.causality` |
+| **Forward-looking risk** | Pre-flight scoring + cascading blast radius | `kgreasoner.risk` |
+| **Counterfactuals** | "What if we'd caught it sooner?" + impact scoring | `kgreasoner.counterfactual` |
 | **RAG memory** | Learning from past incidents / runbooks | `kgreasoner.memory` (TF-IDF vector store) |
 | **Reasoning agent** | Multi-step causal reasoning loop | `kgreasoner.agent` |
 | **LLM synthesis** *(optional)* | Operator-facing natural-language explanation | `kgreasoner.llm` (Claude) |
@@ -85,6 +89,54 @@ The agent runs the reason–act loop from the design document over an
 The result is a structured `ReasoningResult` (trace, root cause, confidence,
 recommended actions) plus a synthesised answer.
 
+## Built for the cases that actually break attribution
+
+A reasoner that always names a culprit is worse than useless in production —
+it will confidently blame the wrong change. These behaviours are the point:
+
+| Situation | What this does |
+| --- | --- |
+| **Two deployments in one change window** | Returns `CONFOUNDED`, names both rivals, and explicitly refuses to recommend a rollback. Escalates to a human or suggests bisecting. |
+| **Metric was already degrading before the deploy** | Disqualifies the candidate (`effect_precedes_cause`) no matter how well it correlates. |
+| **Stuck sensor / flatlined signal** | Zero-variance series cannot be evidence; disqualified. |
+| **Robot offline, sparse telemetry** | Reports `INSUFFICIENT_DATA` instead of a verdict from four samples. |
+| **Different sample rates or clock skew** | Series are aligned on *timestamps*, not list position — the classic source of confident nonsense. |
+| **Mixed tz-aware / tz-naive timestamps** | Normalised rather than raising `TypeError` mid-incident. |
+| **Circular service dependencies** | Cascade traversal is visited-set guarded; terminates. |
+
+```bash
+# Pre-flight: which pending deployment is most likely to hurt, and why?
+python -m kgreasoner.cli risk
+
+# DEPLOY-9100: CRITICAL risk (score 1.00)
+#   [+0.30] no_canary: no TESTED_ON canary before rollout
+#   [+0.25] prerelease_version: MODEL-task_planner_v4.0 version '4.0-beta'
+#   [+0.15] family_incident_history: 'task_planner' linked to 1 prior P0/P1: ['INC-3421']
+#   [+0.20] no_rollback: rollback_available=False; no escape hatch
+#   cascade: ['SVC-navigation'] -> ['SVC-charging', 'SVC-picking'] (127 robots reachable)
+
+# Counterfactual: what would catching it 45 min sooner have been worth?
+python -m kgreasoner.cli whatif --minutes 45
+# Mitigating 45 min earlier would have prevented 382 robot-idle-minutes
+# across 47 robot(s) (37% of total impact), saving ~286.48.
+```
+
+Note the **cascading blast radius**: the naive count is "robots running the
+failed service", which under-counts. Walking `DEPENDS_ON` inbound picks up
+`SVC-charging` and `SVC-picking`, which cannot function without navigation.
+
+Programmatically:
+
+```python
+from kgreasoner import GraphReasoningAgent, build_world
+
+result = GraphReasoningAgent(build_world()).diagnose_idle_time("idle time up")
+if result.is_actionable:            # verdict == "attributed"
+    trigger_rollback(result.root_cause["deploy_id"])
+else:
+    escalate(result.verdict, result.attribution_reason, result.rival_hypotheses)
+```
+
 ## Using Claude for synthesis
 
 The graph + statistics do the *grounding*; Claude turns the evidence into a
@@ -135,16 +187,20 @@ ctx = OpsContext(graph=g, memory=OperationalMemory(), now=datetime.utcnow())
 
 ```
 src/kgreasoner/
-├── schema.py     # node/edge types (Neo4j-compatible labels & relationships)
-├── graph.py      # in-memory property graph + multi-hop traversal
-├── stats.py      # Pearson correlation + temporal-causality heuristic
-├── memory.py     # TF-IDF RAG vector store
-├── tools.py      # the agent's tool surface over graph + memory + stats
-├── agent.py      # GraphReasoningAgent: the reason–act loop
-├── llm.py        # optional Claude synthesis of the diagnosis
-├── seed.py       # synthetic warehouse-idle-time world
-└── cli.py        # `kgreasoner ask` / `kgreasoner demo`
-tests/            # pytest suite (pure-stdlib, no network)
+├── schema.py         # node/edge types (Neo4j-compatible labels & relationships)
+├── graph.py          # in-memory property graph + multi-hop traversal
+├── timeseries.py     # telemetry hygiene: skew, gaps, dupes, tz, flatlines
+├── stats.py          # Pearson correlation + temporal-causality heuristic
+├── causality.py      # guarded attribution + rival-hypothesis ranking
+├── risk.py           # pre-flight risk + cascading blast radius
+├── counterfactual.py # rollback what-if + multi-dimensional impact
+├── memory.py         # TF-IDF RAG vector store
+├── tools.py          # the agent's tool surface over graph + memory + stats
+├── agent.py          # GraphReasoningAgent: the reason–act loop
+├── llm.py            # optional Claude synthesis of the diagnosis
+├── seed.py           # synthetic warehouse-idle-time world
+└── cli.py            # ask / demo / risk / whatif
+tests/                # 106 pytest cases (pure-stdlib, no network)
 examples/         # runnable walk-through
 docs/DESIGN.md    # the architecture this implements
 ```

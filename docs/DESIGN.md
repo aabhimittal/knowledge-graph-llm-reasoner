@@ -130,6 +130,12 @@ User query
 | --- | --- |
 | Graph schema + multi-hop traversal | ✅ implemented (`graph.py`, `schema.py`) |
 | Correlation + temporal causality | ✅ implemented (`stats.py`) |
+| Telemetry hygiene (skew, gaps, dupes, tz, flatlines) | ✅ implemented (`timeseries.py`) |
+| Guarded attribution + confounder detection | ✅ implemented (`causality.py`) |
+| Counterfactual reasoning ("rolled back 1h earlier?") | ✅ implemented (`counterfactual.py`) |
+| Predictive deployment risk scoring | ✅ implemented (`risk.py`) |
+| Cascading failure / blast-radius propagation | ✅ implemented (`risk.py`) |
+| Multi-dimensional impact analysis | ✅ implemented (`counterfactual.py`) |
 | Anomaly detection (z-score) | ✅ implemented (`stats.py`) |
 | RAG memory (TF-IDF) | ✅ implemented (`memory.py`) |
 | Reason–act agent loop | ✅ implemented (`agent.py`, `tools.py`) |
@@ -140,3 +146,29 @@ User query
 The seams are deliberate: `KnowledgeGraph`, `OperationalMemory` and the LLM
 `Synthesizer` are the three places a production system swaps the in-memory demo
 implementation for the real backend without touching the reasoning layer.
+
+## 6. Admitting uncertainty (beyond the original design)
+
+The original design assumes the correlation + Granger step yields *the* root
+cause. Production does not cooperate, so attribution returns one of four
+verdicts instead of always naming a culprit:
+
+| Verdict | Meaning | Action |
+| --- | --- | --- |
+| `ATTRIBUTED` | one candidate leads with a lagged causal signature | safe to auto-roll-back |
+| `CONFOUNDED` | rivals within 0.10 correlation — a bundled change window | escalate / bisect; **never** auto-roll-back |
+| `UNATTRIBUTED` | no candidate shows a causal signature | keep investigating |
+| `INSUFFICIENT_DATA` | telemetry too sparse or too short to decide | fix observability first |
+
+`ReasoningResult.is_actionable` is true only for `ATTRIBUTED`, so a caller
+wiring this to an automated rollback cannot accidentally act on a coin flip.
+
+Guards that downgrade a verdict (never invent one): `effect_precedes_cause`
+(anti-causal ordering), `flatline_cause` / `flatline_effect` (stuck sensor),
+`sparse_telemetry` (coverage below 50%), `insufficient_overlap` (fewer than 8
+time-aligned sample pairs), `no_data`.
+
+One correctness note worth calling out: correlating two metric series by list
+position is wrong whenever their sample rates differ, a robot dropped off the
+network, or clocks are skewed. `timeseries.align` joins on timestamps within a
+tolerance so each compared pair is the same instant.
