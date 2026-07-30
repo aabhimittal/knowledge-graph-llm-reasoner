@@ -18,6 +18,7 @@ offline.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Callable, Dict, List, Optional
 
 from .tools import OpsContext
@@ -38,6 +39,16 @@ class ReasoningResult:
     confidence: float = 0.0
     recommended_actions: List[str] = field(default_factory=list)
     answer: str = ""
+    # How much the evidence actually supports: "attributed", "confounded",
+    # "unattributed" or "insufficient_data". Only "attributed" justifies an
+    # automated rollback; the rest need a human.
+    verdict: str = "unattributed"
+    attribution_reason: str = ""
+    rival_hypotheses: List[str] = field(default_factory=list)
+
+    @property
+    def is_actionable(self) -> bool:
+        return self.verdict == "attributed"
 
     def format_trace(self) -> str:
         lines = []
@@ -83,12 +94,14 @@ class GraphReasoningAgent:
             )
         )
 
-        # Step 2: idle-time incidents in scope.
-        incidents = self.ctx.search_incidents(incident_type=incident_type)
+        # Step 2: idle-time incidents in scope. Bound by the same window as the
+        # deployments — a months-old incident is not evidence about today.
+        since = self.ctx._now() - timedelta(hours=time_window_hours)
+        incidents = self.ctx.search_incidents(incident_type=incident_type, since=since)
         result.steps.append(
             ReasoningStep(
                 thought="Find incidents matching the reported symptom.",
-                action=f"search_incidents(type={incident_type!r})",
+                action=f"search_incidents(type={incident_type!r}, since={since:%Y-%m-%d})",
                 observation=f"Found {len(incidents)} incident(s).",
             )
         )
@@ -97,9 +110,10 @@ class GraphReasoningAgent:
             result.answer = "No matching incidents found in the knowledge graph."
             return result
 
-        # Step 3+4: for each incident, trace impact and score every candidate
-        # deployment by temporal causality. Keep the strongest overall.
+        # Step 3+4: for each incident, trace impact then weigh every candidate
+        # deployment against the others. Keep the best-supported attribution.
         best: Optional[Dict[str, Any]] = None
+        best_attr = None
         for incident in incidents:
             impact = self.ctx.trace_incident_impact(incident["incident_id"])
             result.steps.append(
@@ -115,37 +129,57 @@ class GraphReasoningAgent:
             )
             candidate_ids = {d["deploy_id"] for d in impact["deployments"]}
             candidate_ids |= {d["deploy_id"] for d in deployments}
-            for deploy_id in candidate_ids:
-                corr = self.ctx.calculate_correlation(deploy_id, incident["incident_id"])
+
+            attribution = self.ctx.attribute_incident(
+                incident["incident_id"], sorted(candidate_ids)
+            )
+            for ev in attribution.ranked:
                 result.steps.append(
                     ReasoningStep(
                         thought="Test whether deployment timing explains the spike.",
                         action=(
-                            f"calculate_correlation({deploy_id!r}, "
+                            f"calculate_correlation({ev.candidate_id!r}, "
                             f"{incident['incident_id']!r})"
                         ),
                         observation=(
-                            f"correlation={corr['correlation']:.2f}, "
-                            f"granger_pvalue={corr['granger_pvalue']:.3f}, "
-                            f"likely_causal={corr['likely_causal']}"
+                            f"correlation={ev.correlation:.2f}, "
+                            f"granger_pvalue={ev.granger_pvalue:.3f}, "
+                            f"likely_causal={ev.likely_causal}"
+                            + (
+                                f", disqualified={ev.disqualifiers}"
+                                if ev.disqualifiers
+                                else ""
+                            )
                         ),
                     )
                 )
-                score = corr["correlation"] if corr["likely_causal"] else corr["correlation"] / 2
-                if best is None or score > best["_score"]:
-                    best = {
-                        "_score": score,
-                        "deploy_id": deploy_id,
-                        "incident_id": incident["incident_id"],
-                        "correlation": corr["correlation"],
-                        "granger_pvalue": corr["granger_pvalue"],
-                        "likely_causal": corr["likely_causal"],
-                        "affected_robot_count": impact["affected_robot_count"],
-                        "deployment": next(
-                            (d for d in deployments if d["deploy_id"] == deploy_id),
-                            {"deploy_id": deploy_id},
-                        ),
-                    }
+            result.steps.append(
+                ReasoningStep(
+                    thought="Weigh the rival hypotheses against each other.",
+                    action=f"attribute_incident({incident['incident_id']!r})",
+                    observation=f"verdict={attribution.verdict.value}: {attribution.reason}",
+                )
+            )
+
+            leader = attribution.leader
+            score = leader.score if leader else 0.0
+            if best is None or score > best["_score"]:
+                best_attr = attribution
+                cand = leader.candidate_id if leader else None
+                best = {
+                    "_score": score,
+                    "deploy_id": cand,
+                    "incident_id": incident["incident_id"],
+                    "correlation": leader.correlation if leader else 0.0,
+                    "granger_pvalue": leader.granger_pvalue if leader else 1.0,
+                    "likely_causal": bool(leader and leader.likely_causal),
+                    "verdict": attribution.verdict.value,
+                    "affected_robot_count": impact["affected_robot_count"],
+                    "deployment": next(
+                        (d for d in deployments if d["deploy_id"] == cand),
+                        {"deploy_id": cand} if cand else {},
+                    ),
+                }
 
         # Step 5: retrieve similar historical incidents from RAG memory.
         similar = self.ctx.retrieve_similar_incidents(query, limit=3)
@@ -162,27 +196,58 @@ class GraphReasoningAgent:
             )
         )
 
-        if best is not None:
+        if best_attr is not None:
+            result.verdict = best_attr.verdict.value
+            result.attribution_reason = best_attr.reason
+            result.rival_hypotheses = [r.candidate_id for r in best_attr.rivals]
+
+        if best is not None and best.get("deploy_id"):
             best["similar_incidents"] = similar
             result.root_cause = best
             result.confidence = _confidence(best)
-            result.recommended_actions = _recommendations(best, similar)
+            result.recommended_actions = _recommendations(
+                best, similar, verdict=result.verdict, rivals=result.rival_hypotheses
+            )
 
         result.answer = self.synthesizer(result, self.ctx)
         return result
 
 
 def _confidence(best: Dict[str, Any]) -> float:
-    """Blend correlation strength and causality significance into 0..1."""
+    """Blend correlation strength and causality significance into 0..1.
+
+    A confounded verdict is capped hard: when two deployments are statistically
+    indistinguishable, high correlation is not high confidence in *this* one.
+    """
     corr = max(0.0, min(1.0, abs(best["correlation"])))
     sig = 1.0 - min(1.0, best["granger_pvalue"] / 0.05) * 0.3
     boost = 1.0 if best["likely_causal"] else 0.7
-    return round(min(0.99, corr * sig * boost), 2)
+    score = corr * sig * boost
+    if best.get("verdict") == "confounded":
+        score = min(score, 0.5)
+    return round(min(0.99, score), 2)
 
 
-def _recommendations(best: Dict[str, Any], similar: List[Dict[str, Any]]) -> List[str]:
+def _recommendations(
+    best: Dict[str, Any],
+    similar: List[Dict[str, Any]],
+    verdict: str = "attributed",
+    rivals: Optional[List[str]] = None,
+) -> List[str]:
     dep = best["deployment"]
     model = dep.get("model_name") or dep.get("model_id") or "the deployed model"
+    if verdict == "confounded":
+        # Do not recommend rolling back one of several indistinguishable
+        # candidates — that is how the wrong change gets reverted at 3am.
+        others = ", ".join(rivals or []) or "other concurrent changes"
+        return [
+            f"Immediate: do NOT auto-roll-back — {dep['deploy_id']} cannot be "
+            f"separated from {others} on this evidence. Escalate to a human.",
+            "Short-term: bisect by rolling back one change at a time, or "
+            "re-deploy staggered to disambiguate.",
+            "Long-term: enforce non-overlapping change windows so incidents "
+            "remain attributable.",
+        ]
     actions = [
         f"Immediate: roll back {dep['deploy_id']} ({model}) or restore the previous version.",
     ]
@@ -201,13 +266,25 @@ def default_synthesizer(result: ReasoningResult, ctx: OpsContext) -> str:
     """Deterministic, offline natural-language synthesis of the diagnosis."""
     rc = result.root_cause
     if not rc:
-        return "Unable to attribute the symptom to a specific deployment."
+        base = "Unable to attribute the symptom to a specific deployment."
+        return f"{base} {result.attribution_reason}".strip()
     dep = rc["deployment"]
     model = dep.get("model_name") or dep.get("model_id") or "unknown model"
+    if result.verdict == "confounded":
+        headline = (
+            f"CONFOUNDED ({int(result.confidence * 100)}% confidence): "
+            f"{rc['deploy_id']} ({model}) is the leading suspect for incident "
+            f"{rc['incident_id']}, but cannot be separated from "
+            f"{', '.join(result.rival_hypotheses)}."
+        )
+    else:
+        headline = (
+            f"Root cause identified ({int(result.confidence * 100)}% confidence): "
+            f"deployment {rc['deploy_id']} of {model} caused the idle-time spike "
+            f"in incident {rc['incident_id']}."
+        )
     lines = [
-        f"Root cause identified ({int(result.confidence * 100)}% confidence): "
-        f"deployment {rc['deploy_id']} of {model} caused the idle-time spike "
-        f"in incident {rc['incident_id']}.",
+        headline,
         "",
         "Evidence:",
         f"  - Statistical correlation r={rc['correlation']:.2f}",

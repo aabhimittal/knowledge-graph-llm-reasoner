@@ -53,6 +53,14 @@ def build_world(seed: int = 7) -> OpsContext:
     for rid in robot_ids:
         g.add_edge(rid, Rel.RUNS_SERVICE, "SVC-navigation", error_rate=0.02)
 
+    # A dependency chain so cascading blast radius has something to propagate
+    # through: charging and picking both need navigation to function.
+    for svc, robots in (("SVC-charging", robot_ids[:60]), ("SVC-picking", robot_ids[40:])):
+        g.add_node(svc, Label.SERVICE, service_name=svc.split("-")[1], namespace="fleet")
+        g.add_edge(svc, Rel.DEPENDS_ON, "SVC-navigation")
+        for rid in robots:
+            g.add_edge(rid, Rel.RUNS_SERVICE, svc, error_rate=0.01)
+
     # --- Models + deployments -----------------------------------------------
     # The culprit: task_planner_v3.1, deployed ~2h before the incident.
     g.add_node(
@@ -140,6 +148,62 @@ def build_world(seed: int = 7) -> OpsContext:
         return base
 
     g.add_metric_series("INC-4729", "idle_time_percentage", _series(span_start, n, 1, idle))
+
+    # --- Historical record: the same model family broke the fleet before -----
+    # This is what makes the pre-flight risk score predictive rather than
+    # retrospective: task_planner has a P1 on its record.
+    g.add_node(
+        "MODEL-task_planner_v3.0",
+        Label.MODEL,
+        model_name="task_planner",
+        version="3.0",
+        framework="TensorRT",
+    )
+    g.add_node(
+        "DEPLOY-8100",
+        Label.DEPLOYMENT,
+        model_id="MODEL-task_planner_v3.0",
+        model_name="task_planner_v3.0",
+        timestamp=NOW - timedelta(days=46),
+        rollback_available=True,
+        deployed_by="ci-bot",
+    )
+    g.add_node(
+        "INC-3421",
+        Label.INCIDENT,
+        type="idle_time_spike",
+        severity="P1",
+        start_time=NOW - timedelta(days=46),
+        resolution_time=NOW - timedelta(days=46) + timedelta(hours=3),
+        root_cause="path planning timeout raised to 500ms",
+        duration_minutes=180,
+    )
+    g.add_edge("DEPLOY-8100", Rel.DEPLOYED_MODEL, "MODEL-task_planner_v3.0")
+    g.add_edge("DEPLOY-8100", Rel.CAUSED_INCIDENT, "INC-3421", confidence_score=0.93)
+
+    # --- A pending, unvalidated pre-release deployment (risk demo) -----------
+    g.add_node(
+        "MODEL-task_planner_v4.0",
+        Label.MODEL,
+        model_name="task_planner",
+        version="4.0-beta",
+        framework="TensorRT",
+    )
+    g.add_node(
+        "DEPLOY-9100",
+        Label.DEPLOYMENT,
+        model_id="MODEL-task_planner_v4.0",
+        model_name="task_planner_v4.0-beta",
+        timestamp=NOW - timedelta(minutes=30),
+        rollback_available=False,
+        deployed_by="engineer@example.com",
+    )
+    g.add_edge("DEPLOY-9100", Rel.DEPLOYED_MODEL, "MODEL-task_planner_v4.0")
+    g.add_edge("MODEL-task_planner_v4.0", Rel.RUNNING_ON, "SVC-navigation")
+
+    # The culprit deployment *was* canary-tested (it just wasn't enough).
+    g.add_node("CANARY-01", Label.CANARY_ROBOT, fleet_id="warehouse-east")
+    g.add_edge("DEPLOY-9042", Rel.TESTED_ON, "CANARY-01")
 
     # --- RAG memory: post-mortems / runbooks --------------------------------
     mem = OperationalMemory()

@@ -26,6 +26,7 @@ class Label(str, Enum):
     DEPLOYMENT = "Deployment"
     INCIDENT = "Incident"
     METRIC_SNAPSHOT = "MetricSnapshot"
+    CANARY_ROBOT = "CanaryRobot"
 
 
 class Rel(str, Enum):
@@ -38,6 +39,11 @@ class Rel(str, Enum):
     CAUSED_INCIDENT = "CAUSED_INCIDENT"
     EXPERIENCED_INCIDENT = "EXPERIENCED_INCIDENT"
     HAS_METRICS = "HAS_METRICS"
+    # A service requires another service to function. Used to propagate the
+    # blast radius of a failure through the dependency chain.
+    DEPENDS_ON = "DEPENDS_ON"
+    # A deployment was validated on a canary robot before fleet-wide rollout.
+    TESTED_ON = "TESTED_ON"
 
 
 @dataclass

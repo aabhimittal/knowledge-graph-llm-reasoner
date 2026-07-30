@@ -9,9 +9,13 @@ deployment caused increased robot idle time?".
 See the README for architecture and the design it is based on.
 """
 
+from . import causality, counterfactual, risk, stats, timeseries
 from .agent import GraphReasoningAgent, ReasoningResult, ReasoningStep
+from .causality import Attribution, Evidence, Verdict
+from .counterfactual import Counterfactual, ImpactAnalysis, analyze_impact
 from .graph import KnowledgeGraph
 from .memory import OperationalMemory
+from .risk import BlastRadius, RiskAssessment
 from .schema import Label, Rel
 from .seed import build_world
 from .tools import OpsContext
@@ -26,6 +30,23 @@ __all__ = [
     "Label",
     "Rel",
     "build_world",
+    # causal attribution
+    "Attribution",
+    "Evidence",
+    "Verdict",
+    # forward-looking risk
+    "RiskAssessment",
+    "BlastRadius",
+    # counterfactual + impact
+    "Counterfactual",
+    "ImpactAnalysis",
+    "analyze_impact",
+    # modules
+    "causality",
+    "counterfactual",
+    "risk",
+    "stats",
+    "timeseries",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
